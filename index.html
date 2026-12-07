@@ -27,6 +27,8 @@
       height: 100%;
       display: block;
       cursor: grab;
+      touch-action: none;
+      -webkit-tap-highlight-color: transparent;
     }
 
     #stage-canvas:active {
@@ -107,6 +109,9 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
       });
 
       const getDPR = () => Math.min(window.devicePixelRatio || 1, 2);
+      // Physical viewport height normalized to 1080p: keeps particle size & additive brightness
+      // 100% identical across 100%/125%/150%/200% Windows DPI, Mac Retina, iPads, and phones!
+      const getPointScale = () => Math.max(0.45, Math.min(2.4, (window.innerHeight * getDPR()) / 1080.0));
       renderer.setPixelRatio(getDPR());
       renderer.setSize(window.innerWidth, window.innerHeight);
       renderer.setClearColor(0x01030a, 1);
@@ -142,10 +147,9 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
       // =========================================================================
       // 2. CONTROLLED HDR BLOOM + ACES TONE MAPPING (NO OVEREXPOSURE / WHITEOUT)
       // =========================================================================
-      const canHalfFloat =
-        renderer.capabilities.isWebGL2 ||
-        (!!renderer.extensions.get('OES_texture_half_float') &&
-         !!renderer.extensions.get('OES_texture_half_float_linear'));
+      const canHalfFloat = renderer.capabilities.isWebGL2
+        ? (!!renderer.extensions.get('EXT_color_buffer_half_float') || !!renderer.extensions.get('EXT_color_buffer_float'))
+        : (!!renderer.extensions.get('OES_texture_half_float') && !!renderer.extensions.get('OES_texture_half_float_linear'));
 
       const hdrType = canHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
 
@@ -888,7 +892,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
           blending: THREE.AdditiveBlending,
           uniforms: {
             uTime: { value: 0 },
-            uPixelRatio: { value: getDPR() },
+            uPixelRatio: { value: getPointScale() },
             uRiseProgress: { value: 0 },
             uCrownWave: { value: 0 },
             uTextMorph: { value: 0 },      // 0.0 = Christmas Tree, 1.0 = Giant 3D "圣诞快乐"
@@ -1165,11 +1169,11 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
 
               if (uIsReflection > 0.5) {
                 float blurSpread = 3.4 + reflDepth * 0.28;
-                basePx = clamp(basePx * blurSpread, 5.0, 128.0);
+                basePx = clamp(basePx * blurSpread, 3.0 * uPixelRatio, 128.0 * uPixelRatio);
                 float depthFade = exp(-reflDepth * 0.155);
                 alpha *= (0.145 / (1.0 + reflDepth * 0.18)) * depthFade;
               } else {
-                basePx = clamp(basePx, 1.4, 56.0);
+                basePx = clamp(basePx, 1.0, 56.0 * uPixelRatio);
               }
 
               gl_PointSize = basePx;
@@ -1776,8 +1780,10 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
 
         function update(t, startT, endT) {
           if (t < startT) return;
-          // Gently tighten row spacing on narrower windows so all 16 stay neatly inside frame
-          const xScale = Math.min(1.0, Math.max(0.72, camera.aspect / 1.66));
+          const isPortrait = camera.aspect < 1.05;
+          // On landscape desktop/tablet: symmetrical single chorus row beside Naiwa.
+          // On portrait phone/tablet: neat 2-row stage formation so every character stays big & inside screen!
+          const xScale = isPortrait ? 1.0 : Math.min(1.0, Math.max(0.76, camera.aspect / 1.66));
 
           for (let i = 0; i < members.length; i++) {
             const m = members[i];
@@ -1791,21 +1797,44 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
             m.mesh.visible = true;
             m.reflMesh.visible = true;
 
-            const targetX = s.x * xScale;
-            // Feet rest directly on the frozen ice stage (y = 0.02), plus gentle hover for 奶神 & 奶天使
-            const targetY = s.h * 0.5 + 0.02 + s.hover;
+            let targetX = s.x * xScale;
+            let targetY = s.h * 0.5 + 0.02 + s.hover;
+            let targetZ = s.z;
+            let memberScale = 1.0;
+
+            if (isPortrait) {
+              // Map 8 left + 8 right into 2 neat rows:
+              // Inner 4 per side (|s.x| < 10) stand beside center Naiwa;
+              // Outer 4 per side (|s.x| >= 10) form a cute front row slightly below/forward!
+              const side = s.x < 0 ? -1 : 1;
+              const rank = Math.round((Math.abs(s.x) - 3.1) / 1.9); // 0..7
+              if (rank < 4) {
+                targetX = side * (3.2 + rank * 2.55);
+                targetY = s.h * 0.5 + 0.05 + s.hover;
+                targetZ = 5.1;
+                memberScale = 1.08;
+              } else {
+                const fRank = rank - 4; // 0..3
+                targetX = side * (1.85 + fRank * 2.95);
+                targetY = s.h * 0.5 - 2.65 + s.hover * 0.5;
+                targetZ = 6.3;
+                memberScale = 1.12;
+              }
+            }
+
             const totalDur = Math.max(0.5, endT - myStart);
             const u = Math.min(1.0, (t - myStart) / totalDur);
             const op = smoothstep(0.0, 0.14, u);
 
             m.mat.uniforms.uOpacity.value = op;
-            m.reflMat.uniforms.uOpacity.value = op;
+            // Hide reflection only for front lowered row on portrait so it stays crisp
+            m.reflMat.uniforms.uOpacity.value = (isPortrait && targetY < 0.0) ? 0.0 : op;
 
             const DROP_SPLIT = 0.56;
             let curX = targetX;
             let curY = targetY;
             let curRot = 0;
-            let curSc = 1;
+            let curSc = memberScale;
 
             if (u < DROP_SPLIT) {
               const dp = u / DROP_SPLIT;
@@ -1814,7 +1843,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
               const bounce = dp > 0.78 ? Math.sin(((dp - 0.78) / 0.22) * Math.PI) * 0.36 : 0.0;
               curY = THREE.MathUtils.lerp(startY, targetY, dropEase) - bounce;
               curRot = Math.sin(dp * Math.PI * 2.0 + m.phase) * 0.20 * (1.0 - dp);
-              curSc = 0.80 + 0.20 * dropEase;
+              curSc = memberScale * (0.80 + 0.20 * dropEase);
             } else {
               if (!m.landedBurst) {
                 m.landedBurst = true;
@@ -1822,8 +1851,8 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
                   const a = (k / 12) * Math.PI * 2;
                   sparks.spawn(
                     targetX + Math.cos(a) * 0.42,
-                    0.08,
-                    s.z + 0.1,
+                    targetY - s.h * 0.45,
+                    targetZ + 0.1,
                     Math.cos(a) * (0.9 + Math.random() * 0.9),
                     0.45 + Math.random() * 0.85,
                     (Math.random() - 0.5) * 0.7,
@@ -1833,7 +1862,6 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
                 }
               }
 
-              // Spin 2 full 360° turns and brake upright at EXACTLY t = endT!
               const sp = (u - DROP_SPLIT) / (1.0 - DROP_SPLIT);
               const spinEase = 1.0 - Math.pow(1.0 - sp, 3.0);
               const spinAngle = spinEase * (s.turns * Math.PI * 2.0);
@@ -1854,11 +1882,11 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
               curRot = spinAngle + jiggleRot;
             }
 
-            m.mesh.position.set(curX, curY, s.z);
+            m.mesh.position.set(curX, curY, targetZ);
             m.mesh.rotation.z = curRot;
             m.mesh.scale.set(curSc, curSc, 1);
 
-            m.reflMesh.position.set(curX, -curY - 0.05, s.z);
+            m.reflMesh.position.set(curX, -curY - 0.05, targetZ);
             m.reflMesh.rotation.z = -curRot;
             m.reflMesh.scale.set(curSc, -curSc, 1);
           }
@@ -1922,7 +1950,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
           blending: THREE.AdditiveBlending,
           uniforms: {
             uTime: { value: 0 },
-            uPixelRatio: { value: getDPR() }
+            uPixelRatio: { value: getPointScale() }
           },
           vertexShader: `
             attribute float aPhase;
@@ -2009,7 +2037,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
           blending: THREE.AdditiveBlending,
           uniforms: {
             uColor: { value: new THREE.Color(colorHex) },
-            uPixelRatio: { value: getDPR() },
+            uPixelRatio: { value: getPointScale() },
             uOpacity: { value: 0.0 }
           },
           vertexShader: `
@@ -2096,7 +2124,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
             depthWrite: false,
             blending: THREE.AdditiveBlending,
             uniforms: {
-              uPixelRatio: { value: getDPR() }
+              uPixelRatio: { value: getPointScale() }
             },
             vertexShader: `
               attribute vec3 aColor;
@@ -2323,7 +2351,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
           blending: THREE.AdditiveBlending,
           uniforms: {
             uTime: { value: 0 },
-            uPixelRatio: { value: getDPR() },
+            uPixelRatio: { value: getPointScale() },
             uOpacity: { value: 0.48 }
           },
           vertexShader: `
@@ -2384,11 +2412,10 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
 
       function getAspectAdjustedRadius(baseR) {
         const aspect = window.innerWidth / Math.max(window.innerHeight, 1);
-        // Ensure wide "圣诞快乐" (width 27.4) AND full tree height both fit comfortably on any window ratio!
-        if (aspect < 1.32) {
-          return baseR * (1.32 / Math.max(aspect, 0.48)) * 0.92;
-        }
-        return baseR;
+        const halfFovRad = THREE.MathUtils.degToRad(camera.fov * 0.5);
+        // Guarantee full 27.4-wide "圣诞快乐" + margin fits cleanly on phones, iPads & desktops!
+        const minRForWidth = 14.8 / (Math.tan(halfFovRad) * Math.max(aspect, 0.42));
+        return Math.max(baseR, minRForWidth);
       }
 
       function computeLeftOffscreenX() {
@@ -2702,7 +2729,18 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
         pointerNDC.y = -(e.clientY / window.innerHeight) * 2 + 1;
       }
 
+      const activePointers = new Map();
+      let prevPinchDist = 0;
+      let lastTapTime = 0;
+
       canvas.addEventListener('pointerdown', (e) => {
+        activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (activePointers.size === 2) {
+          const pts = Array.from(activePointers.values());
+          prevPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+          orbit.dragging = false;
+          return;
+        }
         orbit.dragging = true;
         orbit.lastX = e.clientX;
         orbit.lastY = e.clientY;
@@ -2711,6 +2749,22 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
       });
 
       window.addEventListener('pointermove', (e) => {
+        if (activePointers.has(e.pointerId)) {
+          activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        }
+        // Two-finger pinch-to-zoom on mobile & tablet
+        if (activePointers.size === 2 && !storyState.cameraLocked) {
+          const pts = Array.from(activePointers.values());
+          const curDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+          if (prevPinchDist > 0) {
+            const delta = prevPinchDist - curDist;
+            orbit.targetRadius = THREE.MathUtils.clamp(orbit.targetRadius + delta * 0.08, 14.0, 96.0);
+            orbit.idleTimer = 0;
+          }
+          prevPinchDist = curDist;
+          return;
+        }
+
         updateNDC(e);
         mouseEnergy = 1.0;
 
@@ -2754,10 +2808,21 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
       });
 
       window.addEventListener('pointerup', (e) => {
+        activePointers.delete(e.pointerId);
+        if (activePointers.size < 2) prevPinchDist = 0;
         if (!orbit.dragging) return;
         orbit.dragging = false;
 
-        if (e.target === canvas && orbit.movedDist < 7) {
+        if (e.target === canvas && orbit.movedDist < 9) {
+          // Reliable double-tap replay on touch screens (iOS Safari / Android)
+          const now = performance.now();
+          if (e.pointerType === 'touch' && now - lastTapTime < 320) {
+            lastTapTime = 0;
+            startStoryShow();
+            return;
+          }
+          lastTapTime = now;
+
           updateNDC(e);
           const fwd = new THREE.Vector3();
           camera.getWorldDirection(fwd);
@@ -2771,6 +2836,12 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
             sparks.launchFirework(target);
           }
         }
+      });
+
+      window.addEventListener('pointercancel', (e) => {
+        activePointers.delete(e.pointerId);
+        if (activePointers.size < 2) prevPinchDist = 0;
+        orbit.dragging = false;
       });
 
       canvas.addEventListener('dblclick', () => {
@@ -2787,6 +2858,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
 
       window.addEventListener('resize', () => {
         const dpr = getDPR();
+        const ptScale = getPointScale();
         renderer.setPixelRatio(dpr);
         renderer.setSize(window.innerWidth, window.innerHeight);
         camera.aspect = window.innerWidth / window.innerHeight;
@@ -2797,14 +2869,14 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
           orbit.targetRadius = getAspectAdjustedRadius(HERO_RADIUS);
         }
 
-        treeMatMain.uniforms.uPixelRatio.value = dpr;
-        treeMatRefl.uniforms.uPixelRatio.value = dpr;
-        starCoronaMat.uniforms.uPixelRatio.value = dpr;
-        snowSys.mat.uniforms.uPixelRatio.value = dpr;
-        sparks.mat.uniforms.uPixelRatio.value = dpr;
-        openingMeteor.mat.uniforms.uPixelRatio.value = dpr;
-        helixCometA.mat.uniforms.uPixelRatio.value = dpr;
-        helixCometB.mat.uniforms.uPixelRatio.value = dpr;
+        treeMatMain.uniforms.uPixelRatio.value = ptScale;
+        treeMatRefl.uniforms.uPixelRatio.value = ptScale;
+        starCoronaMat.uniforms.uPixelRatio.value = ptScale;
+        snowSys.mat.uniforms.uPixelRatio.value = ptScale;
+        sparks.mat.uniforms.uPixelRatio.value = ptScale;
+        openingMeteor.mat.uniforms.uPixelRatio.value = ptScale;
+        helixCometA.mat.uniforms.uPixelRatio.value = ptScale;
+        helixCometB.mat.uniforms.uPixelRatio.value = ptScale;
 
         rebuildRenderTargets();
       });
