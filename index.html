@@ -147,10 +147,35 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
       // =========================================================================
       // 2. CONTROLLED HDR BLOOM + ACES TONE MAPPING (NO OVEREXPOSURE / WHITEOUT)
       // =========================================================================
-      const canHalfFloat = renderer.capabilities.isWebGL2
-        ? (!!renderer.extensions.get('EXT_color_buffer_half_float') || !!renderer.extensions.get('EXT_color_buffer_float'))
-        : (!!renderer.extensions.get('OES_texture_half_float') && !!renderer.extensions.get('OES_texture_half_float_linear'));
+      // Runtime probe for true renderable + linearly filterable HalfFloat FBO (prevents mobile GPU black/corrupt targets!)
+      function detectSafeHalfFloatRT() {
+        const gl = renderer.getContext();
+        const isGL2 = renderer.capabilities.isWebGL2;
+        const hasExt = isGL2
+          ? (!!renderer.extensions.get('EXT_color_buffer_half_float') || !!renderer.extensions.get('EXT_color_buffer_float'))
+          : (!!renderer.extensions.get('OES_texture_half_float') && !!renderer.extensions.get('OES_texture_half_float_linear'));
+        if (!hasExt) return false;
+        try {
+          const testRT = new THREE.WebGLRenderTarget(2, 2, {
+            type: THREE.HalfFloatType,
+            format: THREE.RGBAFormat,
+            minFilter: THREE.LinearFilter,
+            magFilter: THREE.LinearFilter,
+            depthBuffer: false,
+            stencilBuffer: false
+          });
+          renderer.setRenderTarget(testRT);
+          const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+          renderer.setRenderTarget(null);
+          testRT.dispose();
+          return status === gl.FRAMEBUFFER_COMPLETE;
+        } catch (e) {
+          renderer.setRenderTarget(null);
+          return false;
+        }
+      }
 
+      const canHalfFloat = detectSafeHalfFloatRT();
       const hdrType = canHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
 
       function makeRT(w, h, withDepth) {
@@ -179,7 +204,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
       const brightPassMat = new THREE.ShaderMaterial({
         uniforms: {
           tDiffuse: { value: null },
-          uThreshold: { value: 1.05 },
+          uThreshold: { value: canHalfFloat ? 0.98 : 0.72 },
           uSoftKnee: { value: 0.35 }
         },
         vertexShader: FULL_VERT,
@@ -189,7 +214,9 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
           uniform float uThreshold;
           uniform float uSoftKnee;
           void main() {
-            vec3 c = min(texture2D(tDiffuse, vUv).rgb, vec3(6.0));
+            vec3 raw = texture2D(tDiffuse, vUv).rgb;
+            // Guard against NaN/Inf from any strict GPU driver before clamping
+            vec3 c = clamp(raw, vec3(0.0), vec3(3.6));
             float br = max(max(c.r, c.g), c.b);
             float knee = uThreshold * uSoftKnee + 0.0001;
             float soft = clamp(br - uThreshold + knee, 0.0, 2.0 * knee);
@@ -236,8 +263,8 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
           tBloom1: { value: null },
           tBloom2: { value: null },
           tBloom3: { value: null },
-          uBloomStrength: { value: 0.46 },
-          uExposure: { value: 0.88 },
+          uBloomStrength: { value: canHalfFloat ? 0.36 : 0.42 },
+          uExposure: { value: 0.80 },
           uFlash: { value: 0.0 }
         },
         vertexShader: FULL_VERT,
@@ -265,18 +292,19 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
             vec2 centered = vUv - 0.5;
             float r2 = dot(centered, centered);
 
-            vec3 baseCol = texture2D(tScene, vUv).rgb;
-            vec3 b0 = texture2D(tBloom0, vUv).rgb;
-            vec3 b1 = texture2D(tBloom1, vUv).rgb;
-            vec3 b2 = texture2D(tBloom2, vUv).rgb;
-            vec3 b3 = texture2D(tBloom3, vUv).rgb;
+            vec3 baseCol = max(texture2D(tScene, vUv).rgb, vec3(0.0));
+            vec3 b0 = max(texture2D(tBloom0, vUv).rgb, vec3(0.0));
+            vec3 b1 = max(texture2D(tBloom1, vUv).rgb, vec3(0.0));
+            vec3 b2 = max(texture2D(tBloom2, vUv).rgb, vec3(0.0));
+            vec3 b3 = max(texture2D(tBloom3, vUv).rgb, vec3(0.0));
 
-            vec3 bloom = (b0 * 0.50 + b1 * 0.38 + b2 * 0.24 + b3 * 0.15) * uBloomStrength;
+            vec3 bloom = (b0 * 0.48 + b1 * 0.36 + b2 * 0.22 + b3 * 0.14) * uBloomStrength;
             vec3 hdr = baseCol + bloom + vec3(1.0, 0.88, 0.62) * uFlash;
 
             vec3 mapped = acesFilmic(hdr * uExposure);
-            mapped *= (1.0 - r2 * 0.36);
-            mapped = pow(max(mapped, vec3(0.0)), vec3(1.0 / 2.2));
+            mapped *= (1.0 - r2 * 0.34);
+            // Safe gamma encode (never pow(0.0, y) on strict mobile GPUs!)
+            mapped = pow(max(mapped, vec3(0.00001)), vec3(1.0 / 2.2));
 
             gl_FragColor = vec4(mapped, 1.0);
           }
@@ -499,10 +527,15 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
 
       // =========================================================================
       // 5. HIGH-DEFINITION 3D "圣诞快乐" FONT PARTICLE SAMPLER
+      //    - Landscape (PC / iPad Landscape): grand 1x4 horizontal banner
+      //    - Portrait (Mobile Phone): bold 2x2 stacked grid ("圣 诞" / "快 乐") so text is HUGE & zero clipping!
       // =========================================================================
+      const IS_PORTRAIT_BOOT = (window.innerWidth / Math.max(window.innerHeight, 1)) < 0.85;
+
       function sampleMerryChristmasText(totalParticles) {
-        const cw = 1600;
-        const ch = 440;
+        const is2x2 = IS_PORTRAIT_BOOT;
+        const cw = is2x2 ? 960 : 1600;
+        const ch = is2x2 ? 840 : 440;
         const c = document.createElement('canvas');
         c.width = cw;
         c.height = ch;
@@ -514,13 +547,23 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
         ctx.fillStyle = '#ffffff';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.font = '900 272px "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Heiti SC", "SimHei", sans-serif';
 
-        // Draw the 4 big characters evenly spaced across the 1600px canvas
         const chars = ['圣', '诞', '快', '乐'];
-        const centersX = [235, 612, 988, 1365];
-        for (let i = 0; i < 4; i++) {
-          ctx.fillText(chars[i], centersX[i], 224);
+        if (is2x2) {
+          ctx.font = '900 320px "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Heiti SC", "SimHei", sans-serif';
+          const pos2x2 = [
+            [275, 235], [685, 235],
+            [275, 605], [685, 605]
+          ];
+          for (let i = 0; i < 4; i++) {
+            ctx.fillText(chars[i], pos2x2[i][0], pos2x2[i][1]);
+          }
+        } else {
+          ctx.font = '900 272px "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Heiti SC", "SimHei", sans-serif';
+          const centersX = [235, 612, 988, 1365];
+          for (let i = 0; i < 4; i++) {
+            ctx.fillText(chars[i], centersX[i], 224);
+          }
         }
 
         const imgData = ctx.getImageData(0, 0, cw, ch).data;
@@ -536,7 +579,6 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
         for (let py = 20; py < ch - 20; py += step) {
           for (let px = 20; px < cw - 20; px += step) {
             if (!isFg(px, py)) continue;
-            // Detect crisp stroke contour rim within 3px neighborhood
             const edge =
               !isFg(px - 3, py) ||
               !isFg(px + 3, py) ||
@@ -551,7 +593,6 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
           }
         }
 
-        // Deterministic shuffle helper so stroke coverage is completely uniform
         function shufflePairs(arr) {
           const n = arr.length / 2;
           for (let i = n - 1; i > 0; i--) {
@@ -567,22 +608,19 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
         shufflePairs(fillPts);
 
         const textPos  = new Float32Array(totalParticles * 3);
-        const textMeta = new Float32Array(totalParticles * 3); // x: role (1=edge, 0=fill, -1=ambient), y: normX, z: normY
+        const textMeta = new Float32Array(totalParticles * 3);
 
-        // Dedicate ~92% of tree particles to "圣诞快乐", ~8% to dreamy ambient stardust around the giant text
         const maxTextParticles = Math.floor(totalParticles * 0.92);
         const nEdge = edgePts.length / 2;
         const nFill = fillPts.length / 2;
 
-        // World bounds for giant "圣诞快乐": X in [-13.6, +13.6] (27.2 units wide!), Y in [5.2, 12.6] (7.4 units tall!)
         function mapToWorld(px, py, isEdge) {
           const jx = px + (Math.random() - 0.5) * 1.6;
           const jy = py + (Math.random() - 0.5) * 1.6;
           const normX = Math.max(0, Math.min(1, (jx - 55) / (cw - 110)));
           const normY = Math.max(0, Math.min(1, 1.0 - (jy - 55) / (ch - 110)));
-          const wx = (normX - 0.5) * 27.4;
-          const wy = 5.15 + normY * 7.55;
-          // True 3D extruded stroke thickness!
+          const wx = is2x2 ? ((normX - 0.5) * 15.6) : ((normX - 0.5) * 27.4);
+          const wy = is2x2 ? (5.25 + normY * 11.4) : (5.15 + normY * 7.55);
           const wz = isEdge
             ? ((Math.random() < 0.5 ? -1 : 1) * (0.14 + Math.random() * 0.14))
             : ((Math.random() - 0.5) * 0.56);
@@ -934,7 +972,8 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
               // ---- STAGE A: ENTRANCE TORNADO VORTEX -> CHRISTMAS TREE ----
               float trigger = hNorm * 0.84 + fract(phase * 0.3183) * 0.12;
               float localP  = clamp((uRiseProgress - trigger) / 0.28, 0.0, 1.0);
-              float easeP   = 1.0 - pow(1.0 - localP, 3.0);
+              float invP    = 1.0 - localP;
+              float easeP   = 1.0 - invP * invP * invP;
 
               float spin0 = uTime * 0.75 - easeP * 6.8;
               mat2 rot0 = mat2(cos(spin0), -sin(spin0), sin(spin0), cos(spin0));
@@ -975,9 +1014,10 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
               // Staggered peeling off the tree from top & outer tips into a swirling galaxy stream!
               float morphDelay = (1.0 - hNorm) * 0.20 + fract(phase * 0.417) * 0.15;
               float rawM = clamp((uTextMorph * 1.35 - morphDelay) / 0.85, 0.0, 1.0);
-              // Smooth S-curve with magnetic snap at the end
+              // Smooth S-curve with magnetic snap (polynomial only -> zero pow(0,y) NaN hazard!)
               float easeM = rawM * rawM * (3.0 - 2.0 * rawM);
-              easeM = mix(easeM, 1.0 - pow(1.0 - rawM, 3.2), 0.55);
+              float invM = 1.0 - rawM;
+              easeM = mix(easeM, 1.0 - invM * invM * invM, 0.55);
 
               vec3 finalTextP = aTextPos;
               if (textRole < -0.5) {
@@ -1026,7 +1066,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
                 depthShade = mix(cylShade, 1.0, easeM);
               }
 
-              float apexBalance = mix(mix(1.0, 0.56, pow(hNorm, 1.4)), 1.0, easeM);
+              float apexBalance = mix(mix(1.0, 0.54, hNorm * sqrt(max(hNorm, 0.0))), 1.0, easeM);
 
               // Frosted Blurry Lake Reflection Transform
               float reflDepth = 0.0;
@@ -1038,109 +1078,115 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
                 pos.z += cos(reflDepth * 3.3 + uTime * 1.6 + phase * 2.3) * scatter;
               }
 
-              // ---- TREE COLORING ----
+              // ---- TREE COLORING (100% NaN-FREE POLYNOMIAL SPARKLES FOR ALL DESKTOP & MOBILE GPUS!) ----
               vec3 treeCol = vec3(1.0);
               float treeAlpha = 1.0;
               float treeSizeMul = 1.0;
 
-              float weaveFlash = pow(sin(localP * 3.14159265), 1.6);
+              // CRITICAL: max(..., 0.0) prevents sin(1.0 * 3.14159274) = -8.7e-8 -> pow(neg, 1.6) = NaN on Intel/AMD/Mobile GPUs!
+              float wfBase = max(sin(localP * 3.14159265), 0.0);
+              float weaveFlash = wfBase * sqrt(wfBase);
               float crownDist  = 1.0 - hNorm;
               float crownLit   = smoothstep(crownDist - 0.15, crownDist + 0.12, uCrownWave);
 
               if (layer < 0.5) {
                 if (subParam < -0.5) {
-                  treeCol = vec3(0.45, 0.24, 0.08);
-                  treeAlpha = 0.42;
+                  treeCol = vec3(0.42, 0.22, 0.07);
+                  treeAlpha = 0.40;
                 } else {
-                  treeCol = mix(vec3(0.012, 0.11, 0.05), vec3(0.03, 0.26, 0.12), subParam);
-                  treeAlpha = 0.24 * apexBalance;
+                  treeCol = mix(vec3(0.01, 0.10, 0.04), vec3(0.025, 0.24, 0.10), subParam);
+                  treeAlpha = 0.22 * apexBalance;
                 }
               } else if (layer < 1.5) {
-                float glint = pow(0.5 + 0.5 * sin(uTime * 3.4 + phase * 3.0), 10.0);
+                float s1 = clamp(0.5 + 0.5 * sin(uTime * 3.4 + phase * 3.0), 0.0, 1.0);
+                float s2 = s1 * s1; float s4 = s2 * s2; float glint = s4 * s4 * s2; // s^10 without pow()
                 if (subParam > 0.70) {
-                  treeCol = mix(vec3(0.09, 0.68, 0.36), vec3(0.96, 0.78, 0.36), 0.28 + glint * 0.72) * (0.85 + glint * 0.65);
-                  treeAlpha = 0.68 * apexBalance * depthShade;
-                  treeSizeMul = 1.0 + glint * 0.45;
+                  treeCol = mix(vec3(0.06, 0.62, 0.30), vec3(0.92, 0.72, 0.26), 0.24 + glint * 0.76) * (0.80 + glint * 0.55);
+                  treeAlpha = 0.62 * apexBalance * depthShade;
+                  treeSizeMul = 0.98 + glint * 0.42;
                 } else {
-                  treeCol = mix(vec3(0.035, 0.42, 0.19), vec3(0.22, 0.78, 0.46), glint * 0.85);
-                  treeAlpha = 0.50 * apexBalance * depthShade;
-                  treeSizeMul = 0.92 + glint * 0.35;
+                  treeCol = mix(vec3(0.025, 0.38, 0.16), vec3(0.16, 0.72, 0.40), glint * 0.85);
+                  treeAlpha = 0.46 * apexBalance * depthShade;
+                  treeSizeMul = 0.90 + glint * 0.32;
                 }
               } else if (layer < 2.5) {
-                vec3 baseRib = mix(vec3(1.05, 0.76, 0.28), vec3(0.98, 0.42, 0.60), step(0.5, subParam));
+                vec3 baseRib = mix(vec3(0.98, 0.68, 0.20), vec3(0.95, 0.34, 0.54), step(0.5, subParam));
                 float flow  = 0.65 + 0.35 * sin(hNorm * 26.0 - uTime * 3.2 + subParam * 3.1415);
-                float spark = pow(0.5 + 0.5 * sin(uTime * 4.8 + phase * 2.5), 8.0);
-                treeCol = baseRib * (0.72 + flow * 0.42 + spark * 0.85);
-                treeAlpha = 0.62 * apexBalance * depthShade;
-                treeSizeMul = 0.92 + spark * 0.50;
+                float sp1 = clamp(0.5 + 0.5 * sin(uTime * 4.8 + phase * 2.5), 0.0, 1.0);
+                float sp2 = sp1 * sp1; float sp4 = sp2 * sp2; float spark = sp4 * sp4; // s^8
+                treeCol = baseRib * (0.68 + flow * 0.38 + spark * 0.75);
+                treeAlpha = 0.56 * apexBalance * depthShade;
+                treeSizeMul = 0.90 + spark * 0.46;
               } else if (layer < 3.5) {
-                float pearl = pow(0.5 + 0.5 * sin(uTime * 4.0 + phase * 2.0), 7.0);
-                treeCol = vec3(0.88, 0.82, 0.66) * (0.65 + pearl * 0.90) * (0.35 + 0.65 * crownLit);
-                treeAlpha = (0.30 + 0.32 * crownLit) * apexBalance * depthShade;
-                treeSizeMul = 0.88 + pearl * 0.38;
+                float p1 = clamp(0.5 + 0.5 * sin(uTime * 4.0 + phase * 2.0), 0.0, 1.0);
+                float p2 = p1 * p1; float pearl = p2 * p2 * p2 * p1; // s^7
+                treeCol = vec3(0.84, 0.76, 0.56) * (0.62 + pearl * 0.80) * (0.35 + 0.65 * crownLit);
+                treeAlpha = (0.28 + 0.28 * crownLit) * apexBalance * depthShade;
+                treeSizeMul = 0.86 + pearl * 0.35;
               } else if (layer < 4.5) {
-                vec3 jCol = vec3(1.22, 0.86, 0.26);
-                if (subParam > 0.5 && subParam < 1.5) jCol = vec3(1.32, 0.14, 0.24);
-                else if (subParam >= 1.5 && subParam < 2.5) jCol = vec3(0.75, 1.05, 1.35);
-                else if (subParam >= 2.5) jCol = vec3(0.16, 1.15, 0.76);
+                vec3 jCol = vec3(1.12, 0.76, 0.18);
+                if (subParam > 0.5 && subParam < 1.5) jCol = vec3(1.25, 0.10, 0.20);
+                else if (subParam >= 1.5 && subParam < 2.5) jCol = vec3(0.58, 0.92, 1.25);
+                else if (subParam >= 2.5) jCol = vec3(0.12, 1.05, 0.65);
 
                 float breath = 0.60 + 0.40 * sin(uTime * 2.6 + phase * 1.9);
-                float flash  = pow(0.5 + 0.5 * sin(uTime * 5.2 + phase * 3.7), 10.0);
+                float f1 = clamp(0.5 + 0.5 * sin(uTime * 5.2 + phase * 3.7), 0.0, 1.0);
+                float f2 = f1 * f1; float f4 = f2 * f2; float flash = f4 * f4 * f2; // s^10
                 float awake  = mix(0.28, 1.0, crownLit);
-                treeCol = jCol * (0.82 + breath * 0.52 + flash * 1.15) * awake;
-                treeAlpha = (0.58 + 0.28 * crownLit) * depthShade;
-                treeSizeMul = (0.90 + breath * 0.28 + flash * 0.38) * (0.72 + 0.28 * crownLit);
+                treeCol = jCol * (0.76 + breath * 0.46 + flash * 0.95) * awake;
+                treeAlpha = (0.54 + 0.24 * crownLit) * depthShade;
+                treeSizeMul = (0.88 + breath * 0.25 + flash * 0.35) * (0.72 + 0.28 * crownLit);
               } else {
                 if (subParam < 1.5) {
                   float pulse = 0.4 + 0.6 * sin(uTime * 2.5 + phase * 2.2);
-                  treeCol = mix(vec3(1.1, 0.84, 0.36), vec3(0.30, 0.95, 0.68), fract(phase * 1.7)) * (0.75 + pulse * 0.75);
-                  treeAlpha = 0.35 + 0.45 * pulse;
-                  treeSizeMul = 0.85 + pulse * 0.5;
+                  treeCol = mix(vec3(1.02, 0.76, 0.28), vec3(0.24, 0.88, 0.60), fract(phase * 1.7)) * (0.70 + pulse * 0.65);
+                  treeAlpha = 0.32 + 0.40 * pulse;
+                  treeSizeMul = 0.82 + pulse * 0.45;
                 } else {
-                  float gl = pow(0.5 + 0.5 * sin(uTime * 3.0 + phase * 5.0), 6.0);
+                  float g1 = clamp(0.5 + 0.5 * sin(uTime * 3.0 + phase * 5.0), 0.0, 1.0);
+                  float g2 = g1 * g1; float gl = g2 * g2 * g2; // s^6
                   treeCol = subParam > 2.2
-                    ? vec3(0.95, 0.72, 0.32) * (0.65 + gl * 0.75)
-                    : vec3(0.35, 0.55, 0.78) * (0.42 + gl * 0.55);
-                  treeAlpha = subParam > 2.2 ? 0.52 : 0.28;
-                  treeSizeMul = 0.88 + gl * 0.35;
+                    ? vec3(0.90, 0.66, 0.26) * (0.62 + gl * 0.68)
+                    : vec3(0.30, 0.50, 0.74) * (0.38 + gl * 0.50);
+                  treeAlpha = subParam > 2.2 ? 0.48 : 0.26;
+                  treeSizeMul = 0.85 + gl * 0.32;
                 }
               }
 
-              // ---- GIANT "圣诞快乐" FESTIVE JEWEL COLORING (CRISP GOLDEN RIMS + RUBY-GOLD STROKES!) ----
+              // ---- GIANT "圣诞快乐" FESTIVE JEWEL COLORING (100% NaN-FREE!) ----
               vec3 textCol = vec3(1.0);
               float textAlpha = 0.5;
               float textSizeNorm = 0.82;
 
-              float textTwinkle = pow(0.5 + 0.5 * sin(uTime * 4.2 + phase * 3.7), 9.0);
-              // Sweeping golden highlight wave across 圣 -> 诞 -> 快 -> 乐
-              float shineSweep = exp(-pow((textNormX - uTextShineWave) * 7.5, 2.0));
-              // Periodic gentle traveling shimmer after formation
-              float idleWave = pow(0.5 + 0.5 * sin(textNormX * 8.0 - uTime * 1.8 + textNormY * 2.0), 5.0) * 0.28;
+              float tt1 = clamp(0.5 + 0.5 * sin(uTime * 4.2 + phase * 3.7), 0.0, 1.0);
+              float tt2 = tt1 * tt1; float tt4 = tt2 * tt2; float textTwinkle = tt4 * tt4 * tt1; // s^9
+              // CRITICAL FIX: d * d instead of pow(d, 2.0) — pow(negative, 2.0) is NaN on non-NVIDIA GPUs!
+              float sweepD = (textNormX - uTextShineWave) * 7.5;
+              float shineSweep = exp(-(sweepD * sweepD));
+              float iw1 = clamp(0.5 + 0.5 * sin(textNormX * 8.0 - uTime * 1.8 + textNormY * 2.0), 0.0, 1.0);
+              float iw2 = iw1 * iw1; float idleWave = iw2 * iw2 * iw1 * 0.26; // s^5
 
               if (textRole > 0.5) {
-                // Crisp Champagne-Gold & Diamond Stroke Rim Contour -> 100% razor legible characters!
-                vec3 rimGold = vec3(1.06, 0.80, 0.32);
-                vec3 rimDia  = vec3(1.30, 1.18, 0.88);
-                textCol = mix(rimGold, rimDia, textTwinkle * 0.75 + shineSweep * 0.65);
-                textCol *= (0.85 + textTwinkle * 0.65 + idleWave + shineSweep * 0.9);
+                vec3 rimGold = vec3(1.16, 0.86, 0.28);
+                vec3 rimDia  = vec3(1.32, 1.14, 0.78);
+                textCol = mix(rimGold, rimDia, textTwinkle * 0.72 + shineSweep * 0.62);
+                textCol *= (0.86 + textTwinkle * 0.55 + idleWave + shineSweep * 0.78);
                 textAlpha = 0.64;
-                textSizeNorm = 0.86 + textTwinkle * 0.42 + shineSweep * 0.35;
+                textSizeNorm = 0.86 + textTwinkle * 0.38 + shineSweep * 0.32;
               } else if (textRole > -0.5) {
-                // Rich Festive Ruby-Crimson to Warm Gold Stroke Interior + sparse Emerald/Diamond sparkles
-                vec3 strokeRuby = vec3(0.76, 0.11, 0.22);
-                vec3 strokeGold = vec3(0.88, 0.54, 0.16);
-                vec3 jewelSpark = fract(phase * 3.1) < 0.35 ? vec3(0.18, 0.95, 0.58) : vec3(1.18, 0.95, 0.48);
+                vec3 strokeRuby = vec3(0.84, 0.11, 0.20);
+                vec3 strokeGold = vec3(0.94, 0.56, 0.14);
+                vec3 jewelSpark = fract(phase * 3.1) < 0.35 ? vec3(0.16, 0.92, 0.52) : vec3(1.18, 0.92, 0.42);
                 textCol = mix(strokeRuby, strokeGold, smoothstep(0.08, 0.92, textNormY));
-                textCol = mix(textCol, jewelSpark, textTwinkle * 0.85);
-                textCol += vec3(1.05, 0.82, 0.38) * (shineSweep * 0.85 + idleWave * 0.45);
-                textAlpha = 0.38;
-                textSizeNorm = 0.74 + textTwinkle * 0.38;
+                textCol = mix(textCol, jewelSpark, textTwinkle * 0.82);
+                textCol += vec3(1.02, 0.78, 0.32) * (shineSweep * 0.72 + idleWave * 0.40);
+                textAlpha = 0.40;
+                textSizeNorm = 0.75 + textTwinkle * 0.34;
               } else {
-                // Ambient floating stardust framing the giant text
                 float ambPulse = 0.35 + 0.65 * sin(uTime * 2.6 + phase * 2.3);
-                textCol = mix(vec3(1.02, 0.78, 0.34), vec3(0.32, 0.92, 0.68), fract(phase * 2.1)) * (0.7 + ambPulse * 0.7);
-                textAlpha = 0.30 + 0.35 * ambPulse;
-                textSizeNorm = 0.85 + ambPulse * 0.45;
+                textCol = mix(vec3(0.96, 0.72, 0.28), vec3(0.26, 0.86, 0.62), fract(phase * 2.1)) * (0.68 + ambPulse * 0.62);
+                textAlpha = 0.28 + 0.32 * ambPulse;
+                textSizeNorm = 0.82 + ambPulse * 0.42;
               }
 
               // Blend Tree appearance -> Mid-Flight Stardust Swirl -> "圣诞快乐" appearance
@@ -1311,7 +1357,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
                   sum += texture2D(tMap, vUv + vec2(stepUv.x, -stepUv.y)) * 0.05;
                   sum += texture2D(tMap, vUv + vec2(-stepUv.x, stepUv.y)) * 0.05;
                   if (sum.a < 0.02) discard;
-                  vec3 lin = pow(sum.rgb, vec3(2.2)) * 0.72;
+                  vec3 lin = pow(max(sum.rgb, vec3(0.00001)), vec3(2.2)) * 0.72;
                   // Fade reflection deeper into the ice (head at high vUv.y fades more than feet at low vUv.y)
                   float iceFade = smoothstep(0.95, 0.05, vUv.y) * 0.24 * uOpacity;
                   gl_FragColor = vec4(lin, sum.a * iceFade);
@@ -1325,7 +1371,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
                   vec4 texel = texture2D(tMap, vUv);
                   if (texel.a < 0.08) discard;
                   // Decode sRGB -> Linear + warm ambient tint from the glowing Christmas night scene
-                  vec3 lin = pow(texel.rgb, vec3(2.2)) * vec3(0.96, 0.93, 0.88);
+                  vec3 lin = pow(max(texel.rgb, vec3(0.00001)), vec3(2.2)) * vec3(0.96, 0.93, 0.88);
                   gl_FragColor = vec4(lin, texel.a * uOpacity);
                 }
               `
@@ -1519,7 +1565,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
                   sum += texture2D(tMap, vUv + vec2(st.x, -st.y)) * 0.05;
                   sum += texture2D(tMap, vUv + vec2(-st.x, st.y)) * 0.05;
                   if (sum.a < 0.02) discard;
-                  vec3 lin = pow(sum.rgb, vec3(2.2)) * 0.72;
+                  vec3 lin = pow(max(sum.rgb, vec3(0.00001)), vec3(2.2)) * 0.72;
                   float iceFade = smoothstep(0.95, 0.05, vUv.y) * 0.24 * uOpacity;
                   gl_FragColor = vec4(lin, sum.a * iceFade);
                 }
@@ -1531,7 +1577,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
                 void main() {
                   vec4 texel = texture2D(tMap, vUv);
                   if (texel.a < 0.06) discard;
-                  vec3 lin = pow(texel.rgb, vec3(2.2)) * vec3(0.96, 0.93, 0.88);
+                  vec3 lin = pow(max(texel.rgb, vec3(0.00001)), vec3(2.2)) * vec3(0.96, 0.93, 0.88);
                   gl_FragColor = vec4(lin, texel.a * uOpacity);
                 }
               `
@@ -1615,7 +1661,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
             void main() {
               vec4 texel = texture2D(tMap, vUv);
               if (texel.a < 0.01) discard;
-              vec3 lin = pow(texel.rgb, vec3(2.2));
+              vec3 lin = pow(max(texel.rgb, vec3(0.00001)), vec3(2.2));
               gl_FragColor = vec4(lin, texel.a * uOpacity);
             }
           `
@@ -1721,7 +1767,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
                     sum += texture2D(tMap, vUv + vec2(st.x, -st.y)) * 0.05;
                     sum += texture2D(tMap, vUv + vec2(-st.x, st.y)) * 0.05;
                     if (sum.a < 0.02) discard;
-                    vec3 lin = pow(sum.rgb, vec3(2.2)) * 0.72;
+                    vec3 lin = pow(max(sum.rgb, vec3(0.00001)), vec3(2.2)) * 0.72;
                     float iceFade = smoothstep(0.95, 0.05, vUv.y) * 0.22 * uOpacity;
                     gl_FragColor = vec4(lin, sum.a * iceFade);
                   }
@@ -1733,7 +1779,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
                   void main() {
                     vec4 texel = texture2D(tMap, vUv);
                     if (texel.a < 0.04) discard;
-                    vec3 lin = pow(texel.rgb, vec3(2.2)) * vec3(0.97, 0.95, 0.90);
+                    vec3 lin = pow(max(texel.rgb, vec3(0.00001)), vec3(2.2)) * vec3(0.97, 0.95, 0.90);
                     gl_FragColor = vec4(lin, texel.a * uOpacity);
                   }
                 `
@@ -1803,22 +1849,21 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
             let memberScale = 1.0;
 
             if (isPortrait) {
-              // Map 8 left + 8 right into 2 neat rows:
-              // Inner 4 per side (|s.x| < 10) stand beside center Naiwa;
-              // Outer 4 per side (|s.x| >= 10) form a cute front row slightly below/forward!
+              // Map all 16 members into 2 super-clean compact rows guaranteed 100% inside narrow portrait phones!
               const side = s.x < 0 ? -1 : 1;
               const rank = Math.round((Math.abs(s.x) - 3.1) / 1.9); // 0..7
+              const fitW = Math.min(1.0, Math.max(0.76, camera.aspect / 0.55));
               if (rank < 4) {
-                targetX = side * (3.2 + rank * 2.55);
-                targetY = s.h * 0.5 + 0.05 + s.hover;
+                targetX = side * (2.22 + rank * 1.44) * fitW;
+                targetY = s.h * 0.38 + 0.04 + s.hover * 0.8;
                 targetZ = 5.1;
-                memberScale = 1.08;
+                memberScale = 0.72 * fitW;
               } else {
                 const fRank = rank - 4; // 0..3
-                targetX = side * (1.85 + fRank * 2.95);
-                targetY = s.h * 0.5 - 2.65 + s.hover * 0.5;
-                targetZ = 6.3;
-                memberScale = 1.12;
+                targetX = side * (0.98 + fRank * 1.72) * fitW;
+                targetY = s.h * 0.38 - 2.15 + s.hover * 0.4;
+                targetZ = 6.2;
+                memberScale = 0.76 * fitW;
               }
             }
 
@@ -2146,7 +2191,7 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
                 float tw = 0.7 + 0.3 * sin(aLife.x * 28.0);
                 gl_PointSize = clamp((2.0 + ratio * 4.4) * uPixelRatio * (19.0 / max(-mv.z, 1.2)), 1.4, 44.0);
                 vColor = aColor * (1.05 + ratio * 1.05) * tw;
-                vAlpha = pow(ratio, 0.75);
+                vAlpha = pow(max(ratio, 0.0001), 0.75);
               }
             `,
             fragmentShader: `
@@ -2413,8 +2458,10 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
       function getAspectAdjustedRadius(baseR) {
         const aspect = window.innerWidth / Math.max(window.innerHeight, 1);
         const halfFovRad = THREE.MathUtils.degToRad(camera.fov * 0.5);
-        // Guarantee full 27.4-wide "圣诞快乐" + margin fits cleanly on phones, iPads & desktops!
-        const minRForWidth = 14.8 / (Math.tan(halfFovRad) * Math.max(aspect, 0.42));
+        // Portrait uses compact 2x2 "圣 诞 / 快 乐" (half-width ~8.8) so tree & characters stay BIG on phones!
+        // Landscape uses grand 1x4 "圣 诞 快 乐" (half-width ~14.8).
+        const reqHalfW = IS_PORTRAIT_BOOT ? 9.2 : 14.8;
+        const minRForWidth = reqHalfW / (Math.tan(halfFovRad) * Math.max(aspect, 0.42));
         return Math.max(baseR, minRForWidth);
       }
 
@@ -2655,8 +2702,8 @@ NAIWA_VIDEO.bg = "data:image/webp;base64,UklGRnRTAABXRUJQVlA4WAoAAAAQAAAAMQIAZgI
           treeMatRefl.uniforms.uTextMorph.value = mp;
           floorUniforms.uTextMorph.value = mp;
 
-          // Background cut-out fades gently from 0% to 22% (more transparent & atmospheric!)
-          bgOverlay.mat.uniforms.uOpacity.value = 0.22 * smoothstep(MORPH_START + 0.6, VIDEO_END, t);
+          // Background cut-out fades gently from 0% to 17% (subtle atmospheric watermark so golden text pops crisply!)
+          bgOverlay.mat.uniforms.uOpacity.value = 0.17 * smoothstep(MORPH_START + 0.6, VIDEO_END, t);
 
           // 16 Milky Frog family characters drop from sky, spin 2 full turns, and stop at EXACTLY VIDEO_END, then gently jiggle!
           familySquad.update(t, MORPH_START, VIDEO_END);
